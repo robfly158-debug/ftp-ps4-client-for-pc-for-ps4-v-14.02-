@@ -12,3 +12,12 @@ F10                   actions menu
 Server must be an IPv4 address, not a hostname. Plain FTP only (no FTPS/SFTP).
 Settings, including passwords in plain text, are saved to config.ini next to the exe.
 Language: set "language" in config.ini to a file name from assets\langs.
+
+v1.0c fixes
+- A failed or cancelled download no longer wipes the file you already had
+- Cancel now stops the current file, not only the next one
+- Long file names are no longer cut off (this also broke folder delete)
+- Failed folder delete on the PS4 is now reported
+- Symlinks no longer show as "name -> target"
+- A failed size check no longer drops the connection
+- Fixed trailing-slash folder paths, possible crashes after a dropped connection and long-path overflows
