@@ -1,0 +1,3 @@
+third_party/SDL2-*/
+build/
+*.o
