@@ -95,10 +95,12 @@ void FtpSession::doList(const std::string& path) {
 void FtpSession::requestList(const std::string& path) {
     post([path](FtpSession& s) { s.doList(path); });
 }
-void FtpSession::listingSnapshot(std::string& path, std::vector<FtpEntry>& out, uint64_t& ver) {
+bool FtpSession::listingSnapshot(std::string& path, std::vector<FtpEntry>& out, uint64_t& ver) {
     std::lock_guard<std::mutex> g(m_);
+    if (ver == listVer_) return false;
     path = listPath_; ver = listVer_;
     out = listing_;
+    return true;
 }
 
 void FtpSession::worker() {
@@ -116,6 +118,7 @@ void FtpSession::worker() {
             try { t(*this); }
             catch (const std::exception& ex) { LOGE("Task error: %s", ex.what()); }
             catch (...) { LOGE("Task error (unknown)"); }
+            ftp_.quiet = false;
             setBusy("");
             busy = false;
             continue;
@@ -200,7 +203,7 @@ bool FtpSession::runTransfer(const XferPtr& x) {
             int64_t have = fileSize(x->local);
             uint64_t offset = 0;
             if (x->size == 0) { uint64_t sz = 0; if (ftp_.size(x->remote, sz) == FtpErr::Ok) x->size = sz; }
-            if (have > 0 && x->size > 0 && (uint64_t)have < x->size) offset = (uint64_t)have;  // resume
+            if (!x->noResume && have > 0 && x->size > 0 && (uint64_t)have < x->size) offset = (uint64_t)have;  // resume
             FILE* f = ufopen(x->local, offset ? "ab" : "wb");
             if (!f) { x->setError("cannot open local file for writing"); x->state = (int)XferState::Failed; LOGE("%s: %s", x->local.c_str(), x->error().c_str()); return false; }
             if (offset) LOGI("Resuming %s at %s", remoteBase(x->remote).c_str(), humanSize(offset).c_str());

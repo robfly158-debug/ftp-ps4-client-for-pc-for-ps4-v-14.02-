@@ -1,0 +1,186 @@
+diff --git a/LibOrbisPkg/PFS/PFSBuilder.cs b/LibOrbisPkg/PFS/PFSBuilder.cs
+index 6579689..b5d204e 100644
+--- a/LibOrbisPkg/PFS/PFSBuilder.cs
++++ b/LibOrbisPkg/PFS/PFSBuilder.cs
+@@ -195,14 +195,14 @@ namespace LibOrbisPkg.PFS
+           // We can do the actual data blocks in parallel
+           Parallel.ForEach(
+             data_sigs,
+-            () => Tuple.Create(new byte[properties.BlockSize], new HMACSHA256(signKey)),
++            () => Tuple.Create(new byte[properties.BlockSize], new FastHmac(signKey)),
+             (sig, status, local) =>
+             {
+               var (sig_buffer, hmac) = local;
+               var position = sig.Block * sig_buffer.Length;
+               view.ReadArray(position, sig_buffer, 0, sig_buffer.Length);
+               position = sig.SigOffset;
+-              view.WriteArray(position, Crypto.HmacSha256(signKey, sig_buffer), 0, 32);
++              view.WriteArray(position, hmac.ComputeHash(sig_buffer), 0, 32);
+               view.Write(position + 32, (int)sig.Block);
+               return local;
+             },
+diff --git a/LibOrbisPkg/PKG/PkgBuilder.cs b/LibOrbisPkg/PKG/PkgBuilder.cs
+index f57f354..3bbb815 100644
+--- a/LibOrbisPkg/PKG/PkgBuilder.cs
++++ b/LibOrbisPkg/PKG/PkgBuilder.cs
+@@ -213,7 +213,7 @@ namespace LibOrbisPkg.PKG
+       {
+         Parallel.ForEach(
+           Enumerable.Range(chunkOffset, totalChunks),
+-          () => Tuple.Create(SHA256.Create(), new byte[CHUNK_SIZE]),
++          () => Tuple.Create(Crypto.NewSha256(), new byte[CHUNK_SIZE]),
+           (chunk, _, local) =>
+           {
+             var (sha, buffer) = local;
+diff --git a/LibOrbisPkg/Util/Crypto.cs b/LibOrbisPkg/Util/Crypto.cs
+index 4d92f13..69790e0 100644
+--- a/LibOrbisPkg/Util/Crypto.cs
++++ b/LibOrbisPkg/Util/Crypto.cs
+@@ -8,8 +8,53 @@ using System.Numerics;
+ 
+ namespace LibOrbisPkg.Util
+ {
++  /// <summary>HMAC-SHA256 on top of the operating system's (hardware accelerated) SHA256.</summary>
++  public class FastHmac : IDisposable
++  {
++    private readonly SHA256 sha = Crypto.NewSha256();
++    private readonly byte[] ipad = new byte[64], opad = new byte[64];
++    public FastHmac(byte[] key)
++    {
++      if (key.Length > 64) key = sha.ComputeHash(key);
++      for (int i = 0; i < 64; i++)
++      {
++        byte k = i < key.Length ? key[i] : (byte)0;
++        ipad[i] = (byte)(k ^ 0x36);
++        opad[i] = (byte)(k ^ 0x5c);
++      }
++    }
++    private byte[] Finish()
++    {
++      sha.TransformFinalBlock(ipad, 0, 0);
++      var inner = sha.Hash;
++      sha.Initialize();
++      sha.TransformBlock(opad, 0, 64, null, 0);
++      sha.TransformFinalBlock(inner, 0, inner.Length);
++      return sha.Hash;
++    }
++    public byte[] ComputeHash(byte[] data)
++    {
++      sha.Initialize();
++      sha.TransformBlock(ipad, 0, 64, null, 0);
++      sha.TransformBlock(data, 0, data.Length, null, 0);
++      return Finish();
++    }
++    public byte[] ComputeHash(Stream data)
++    {
++      sha.Initialize();
++      sha.TransformBlock(ipad, 0, 64, null, 0);
++      var buf = new byte[0x10000];
++      for (int n; (n = data.Read(buf, 0, buf.Length)) > 0;) sha.TransformBlock(buf, 0, n, null, 0);
++      return Finish();
++    }
++    public void Dispose() => sha.Dispose();
++  }
++
+   public static class Crypto
+   {
++    // SHA256.Create() is a slow managed implementation on .NET Framework
++    public static SHA256 NewSha256() => new SHA256Cng();
++
+     /// <summary>
+     /// From FPKG code:
+     /// a common function to generate a final key for PFS
+@@ -244,11 +289,11 @@ namespace LibOrbisPkg.Util
+     /// <summary>
+     /// Computes the SHA256 hash of the given data.
+     /// </summary>
+-    public static byte[] Sha256(byte[] data) => SHA256.Create().ComputeHash(data);
++    public static byte[] Sha256(byte[] data) => NewSha256().ComputeHash(data);
+     public static byte[] Sha256(Stream data)
+     {
+       data.Position = 0;
+-      return SHA256.Create().ComputeHash(data);
++      return NewSha256().ComputeHash(data);
+     }
+     /// <summary>
+     /// Computes the SHA256 hash of the data in the stream between (start) and (start+length)
+@@ -262,11 +307,11 @@ namespace LibOrbisPkg.Util
+     }
+ 
+     public static byte[] HmacSha256(byte[] key, byte[] data)
+-      => new HMACSHA256(key).ComputeHash(data);
++      => new FastHmac(key).ComputeHash(data);
+     public static byte[] HmacSha256(byte[] key, Stream data)
+     {
+       data.Position = 0;
+-      return new HMACSHA256(key).ComputeHash(data);
++      return new FastHmac(key).ComputeHash(data);
+     }
+     public static byte[] HmacSha256(byte[] key, Stream data, long start, long length)
+     {
+diff --git a/LibOrbisPkg/Util/XtsBlockTransform.cs b/LibOrbisPkg/Util/XtsBlockTransform.cs
+index 36a3191..e8aba26 100644
+--- a/LibOrbisPkg/Util/XtsBlockTransform.cs
++++ b/LibOrbisPkg/Util/XtsBlockTransform.cs
+@@ -11,8 +11,7 @@ namespace LibOrbisPkg.Util
+     private SymmetricAlgorithm tweakCipher;
+ 
+     private byte[] tweak = new byte[16];
+-    private byte[] xor = new byte[16];
+-    private byte[] xor2 = new byte[16];
++    private ulong[] tweaks, data;
+     private byte[] encryptedTweak = new byte[16];
+ 
+     /// <summary>
+@@ -53,28 +52,32 @@ namespace LibOrbisPkg.Util
+       using (var cryptor = encrypt ? cipher.CreateEncryptor() : cipher.CreateDecryptor())
+       {
+         tweakEncryptor.TransformBlock(tweak, 0, 16, encryptedTweak, 0);
+-        for (int destOffset = 0; destOffset < sector.Length; destOffset += 16)
++        // Whole sector at once: one cipher call instead of one for every 16 bytes
++        int words = sector.Length / 8;
++        if (tweaks == null || tweaks.Length != words)
+         {
+-          for (var x = 0; x < 16; x++)
+-          {
+-            xor[x] = (byte)(sector[x + destOffset] ^ encryptedTweak[x]);
+-          }
+-          cryptor.TransformBlock(xor, 0, 16, xor, 0);
+-          for (var x = 0; x < 16; x++)
+-          {
+-            sector[x + destOffset] = (byte)(xor[x] ^ encryptedTweak[x]);
+-          }
++          tweaks = new ulong[words];
++          data = new ulong[words];
++        }
++        ulong lo = BitConverter.ToUInt64(encryptedTweak, 0), hi = BitConverter.ToUInt64(encryptedTweak, 8);
++        Buffer.BlockCopy(sector, 0, data, 0, sector.Length);
++        for (int i = 0; i < words; i += 2)
++        {
++          tweaks[i] = lo;
++          tweaks[i + 1] = hi;
++          data[i] ^= lo;
++          data[i + 1] ^= hi;
+           // GF-Multiply Tweak
+-          int feedback = 0;
+-          for (int k = 0; k < 16; k++)
+-          {
+-            byte tmp = encryptedTweak[k];
+-            encryptedTweak[k] = (byte)(2 * encryptedTweak[k] | feedback);
+-            feedback = (tmp & 0x80) >> 7;
+-          }
+-          if (feedback != 0)
+-            encryptedTweak[0] ^= 0x87;
++          ulong carry = hi >> 63;
++          hi = hi << 1 | lo >> 63;
++          lo = lo << 1 ^ carry * 0x87;
+         }
++        Buffer.BlockCopy(data, 0, sector, 0, sector.Length);
++        cryptor.TransformBlock(sector, 0, sector.Length, sector, 0);
++        Buffer.BlockCopy(sector, 0, data, 0, sector.Length);
++        for (int i = 0; i < words; i++)
++          data[i] ^= tweaks[i];
++        Buffer.BlockCopy(data, 0, sector, 0, sector.Length);
+       }
+     }
+   }

@@ -25,6 +25,7 @@ struct XferItem {
     std::string error() { std::lock_guard<std::mutex> l(em); return err; }
     int retries = 0;
     bool skipIfSameSize = false;
+    bool noResume = false;  // PS4 decrypts executables while sending: the size differs from LIST and REST offsets do not line up
 private:
     std::mutex em;
     std::string err;
@@ -50,7 +51,8 @@ public:
 
     // ---- UI helpers (thread-safe) ----
     void requestList(const std::string& path);
-    void listingSnapshot(std::string& path, std::vector<FtpEntry>& out, uint64_t& ver);
+    // Copies the listing only if it is newer than ver. Returns true if it was.
+    bool listingSnapshot(std::string& path, std::vector<FtpEntry>& out, uint64_t& ver);
     void queueDownload(const std::string& remote, const std::string& local, bool isDir, uint64_t size);
     void queueUpload(const std::string& local, const std::string& remote, bool isDir);
     void remoteDelete(const std::string& path, bool isDir);

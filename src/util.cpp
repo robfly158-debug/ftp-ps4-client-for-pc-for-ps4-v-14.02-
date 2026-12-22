@@ -26,10 +26,10 @@
 // ---------------- logging ----------------
 Log& Log::get() { static Log l; return l; }
 void Log::add(LogLevel l, const std::string& s) {
+    std::lock_guard<std::mutex> g(m_);  // also covers localtime's shared buffer
     std::time_t t = std::time(nullptr);
     char tb[16];
     std::strftime(tb, sizeof tb, "%H:%M:%S", std::localtime(&t));
-    std::lock_guard<std::mutex> g(m_);
     lines_.push_back({l, s, tb});
     if (lines_.size() > 5000) lines_.erase(lines_.begin(), lines_.begin() + 1000);
     ver_++;
@@ -154,7 +154,8 @@ bool readWholeFile(const std::string& path, std::vector<uint8_t>& out) {
 }
 bool writeWholeFile(const std::string& path, const void* d, size_t n) {
     FILE* f = ufopen(path, "wb"); if (!f) return false;
-    bool ok = fwrite(d, 1, n, f) == n; fclose(f); return ok;
+    bool ok = n == 0 || fwrite(d, 1, n, f) == n;
+    return fclose(f) == 0 && ok;
 }
 uint64_t nowMs() {
     return (uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(

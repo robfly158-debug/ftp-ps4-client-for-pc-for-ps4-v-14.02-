@@ -1,0 +1,2 @@
+#include <winresrc.h>
+101 RCDATA "third_party/pkgtool/PkgTool.exe"

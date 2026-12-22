@@ -6,6 +6,7 @@
 #include "imgui_impl_sdlrenderer2.h"
 #include <SDL.h>
 
+#include "cheats.h"
 #include "games.h"
 #include "ps4debug.h"
 #include "scanner.h"
@@ -14,6 +15,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <ctime>
 #include <map>
 #include <set>
 
@@ -62,7 +64,7 @@ static void loadCfg(AppCfg& c, FpkgSettings& f) {
         else if (k == "pkgcmd") f.pkgCmd = v; else if (k == "fselfcmd") f.fselfCmd = v;
         else if (k == "excludes") f.excludes = v; else if (k == "mergepatch") f.mergePatch = v == "1";
         else if (k == "httpport") f.httpPort = atoi(v.c_str()); else if (k == "rpiport") f.rpiPort = atoi(v.c_str());
-        else if (k == "pcip") f.pcIp = v;
+        else if (k == "pcip") f.pcIp = v; else if (k == "ps4dir") f.ps4Dir = v;
     }
 }
 static void saveCfg(const AppCfg& c, const FpkgSettings& f) {
@@ -75,7 +77,7 @@ static void saveCfg(const AppCfg& c, const FpkgSettings& f) {
     kv("lastpayload", c.lastPayload); kv("uiscale", strfmt("%.2f", c.uiScale)); kv("ps4debug", c.ps4debugPath); kv("textscale", strfmt("%.2f", c.textScale)); kv("autoloaddbg", c.autoLoadDbg ? "1" : "0");
     kv("workdir", f.workDir); kv("pkgtool", f.pkgTool); kv("pkgcmd", f.pkgCmd); kv("fselfcmd", f.fselfCmd);
     kv("excludes", f.excludes); kv("mergepatch", f.mergePatch ? "1" : "0"); kv("httpport", std::to_string(f.httpPort));
-    kv("rpiport", std::to_string(f.rpiPort)); kv("pcip", f.pcIp);
+    kv("rpiport", std::to_string(f.rpiPort)); kv("pcip", f.pcIp); kv("ps4dir", f.ps4Dir);
     writeWholeFile(iniPath(), s.data(), s.size());
 }
 
@@ -139,6 +141,11 @@ struct App {
     // PS4 finder
     std::mutex findM; std::vector<std::string> foundHosts; std::atomic<bool> finding{false};
     uint64_t lastNpPoll = 0;
+
+    // cheats tab
+    CheatUploader cheatUp;
+    std::string cheatFilter;
+    bool cheatsTabOpen = false, cheatChoicesOnly = false;
 
     // payload tab
     std::string payloadStatus;
@@ -282,9 +289,8 @@ static void drawTopBar(App& a) {
 
 // ============================================================ files tab
 static void drawRemote(App& a, float h) {
-    std::string p; uint64_t ver;
-    a.ftp.listingSnapshot(p, a.remote, ver);
-    if (ver != a.remoteVer) { a.remoteVer = ver; a.remotePath = p; a.remotePathEdit = p; a.remoteSel.clear(); }
+    std::string p;
+    if (a.ftp.listingSnapshot(p, a.remote, a.remoteVer)) { a.remotePath = p; a.remotePathEdit = p; a.remoteSel.clear(); }
     bool conn = a.ftp.state() == ConnState::Connected;
     ImGui::BeginChild("remote", ImVec2(0, h), true);
     ImGui::TextColored(ImVec4(0.5f, 0.8f, 1, 1), "PS4");
@@ -448,10 +454,9 @@ static void drawQueue(App& a) {
         ImGui::TableSetupColumn("Status", ImGuiTableColumnFlags_WidthStretch);
         ImGui::TableHeadersRow();
         // show active/queued/failed first, then most recent finished
-        std::stable_sort(xs.begin(), xs.end(), [](const XferPtr& p, const XferPtr& q) {
-            auto rank = [](int s) { return s == (int)XferState::Active ? 0 : s == (int)XferState::Failed ? 1 : s == (int)XferState::Queued ? 2 : 3; };
-            return rank(p->state) < rank(q->state);
-        });
+        std::vector<XferPtr> by[4];
+        for (auto& x : xs) { int s = x->state; by[s == (int)XferState::Active ? 0 : s == (int)XferState::Failed ? 1 : s == (int)XferState::Queued ? 2 : 3].push_back(std::move(x)); }
+        xs.clear(); for (auto& b : by) xs.insert(xs.end(), std::make_move_iterator(b.begin()), std::make_move_iterator(b.end()));
         ImGuiListClipper clip; clip.Begin((int)xs.size());
         while (clip.Step()) for (int i = clip.DisplayStart; i < clip.DisplayEnd; i++) {
             auto& x = xs[i];
@@ -480,7 +485,8 @@ static void drawQueue(App& a) {
 
 static void drawLog(App& a) {
     static uint64_t lastVer = 0;
-    auto lines = Log::get().snapshot();
+    static std::vector<LogLine> lines; static uint64_t linesVer = ~0ull;
+    if (uint64_t v = Log::get().version(); v != linesVer) { linesVer = v; lines = Log::get().snapshot(); }
     if (ImGui::SmallButton("Clear log")) Log::get().clear();
     ImGui::SameLine(); ImGui::Checkbox("Auto-scroll", &a.autoScrollLog);
     ImGui::SameLine(); ImGui::SetNextItemWidth(260 * a.cfg.uiScale);
@@ -586,10 +592,16 @@ static void drawGamesTab(App& a) {
             ImGui::TextDisabled("Category: %s  %s", gi.category.c_str(), gi.hasPatch ? "| update installed" : "");
             ImGui::TableNextColumn();
             ImGui::BeginDisabled(a.games.busy() || !conn);
-            if (ImGui::Button("Dump + Build fPKG")) a.games.dumpAndBuild(g);
+            bool canBuild = GameManager::hasBuiltinTool() || !a.games.cfg.pkgTool.empty();
+            ImGui::BeginDisabled(!canBuild);
+            if (ImGui::Button("Build fPKG onto PS4")) a.games.dumpAndBuild(g, true);
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                ImGui::SetTooltip(canBuild ? "Start the game first. Builds the fPKG (update included), saves it to %s on the PS4,\nthen removes the temporary files from this PC. Run again to continue if interrupted." : "Building needs the Windows version.", a.games.cfg.ps4Dir.c_str());
             ImGui::EndDisabled();
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Downloads /mnt/sandbox/pfsmnt/%s-app0 (+patch0 merged), writes GP4, runs the PKG tool.\nResumable: run again to continue an interrupted dump.", g->titleId.c_str());
             ImGui::SameLine();
+            if (ImGui::Button("Build on PC")) a.games.dumpAndBuild(g, false);
+            ImGui::EndDisabled();
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Same, but keeps the game files and the fPKG in the work folder.");
             ImGui::BeginDisabled(a.games.busy());
             if (ImGui::Button("Rebuild")) a.games.buildOnly(g);
             ImGui::EndDisabled();
@@ -1296,6 +1308,100 @@ static void drawPayloadTab(App& a) {
     ImGui::SameLine(); ImGui::TextUnformatted(a.payloadStatus.c_str());
 }
 
+// ============================================================ cheats tab
+static void drawCheatsTab(App& a) {
+    CheatUploader& u = a.cheatUp;
+    ImGui::TextWrapped("Upload GoldHEN cheats and game patches. Add .zip files or folders; everything is sorted into the right folder under %s.", CheatUploader::kRoot);
+    bool busy = u.loading || u.uploading;
+    ImGui::BeginDisabled(busy);
+#ifndef __ANDROID__
+    if (ImGui::Button("Add zip / file...")) { auto f = openFileDialog("Cheats and patches", "*.zip;*.json;*.shn;*.mc4;*.xml"); if (!f.empty()) u.add({f}); }
+    ImGui::SameLine();
+    if (ImGui::Button("Add folder...")) { auto f = pickFolderDialog(); if (!f.empty()) u.add({f}); }
+    ImGui::SameLine();
+#endif
+    ImGui::BeginDisabled(a.localSel.empty());
+    if (ImGui::Button("Add selection from Files tab")) {
+        std::vector<std::string> v;
+        for (auto& n : a.localSel) v.push_back(p2u8(u8p(a.cfg.localDir) / u8p(n)));
+        u.add(v);
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine(); if (ImGui::Button("Clear##ch")) u.clear();
+    ImGui::EndDisabled();
+#ifndef __ANDROID__
+    ImGui::SameLine(); ImGui::TextDisabled("or drop files on this window");
+#endif
+
+    ImGui::SetNextItemWidth(200 * a.cfg.uiScale); InputStr("Filter (e.g. CUSA04762)", &a.cheatFilter);
+    NowPlaying np = a.games.nowPlaying();
+    if (np.valid) { ImGui::SameLine(); if (ImGui::SmallButton(("Only " + np.title + "##np").c_str())) a.cheatFilter = np.titleId; }
+    if (!a.cheatFilter.empty()) { ImGui::SameLine(); if (ImGui::SmallButton("Show all##ch")) a.cheatFilter.clear(); }
+
+    static std::vector<std::string> all, multi; static std::string lastFilter; static uint64_t lastVer = ~0ull;
+    if (uint64_t v = u.version; v != lastVer || lastFilter != a.cheatFilter) {
+        lastVer = v; lastFilter = a.cheatFilter; all = u.match(a.cheatFilter); multi = u.match(a.cheatFilter, true);
+    }
+    const std::vector<std::string>& keys = all;
+    bool conn = a.ftp.state() == ConnState::Connected;
+    ImGui::BeginDisabled(!conn || busy || keys.empty());
+    if (ImGui::Button(strfmt("Upload %zu files to PS4###chup", keys.size()).c_str())) {
+        char ts[32]; time_t t = time(nullptr); strftime(ts, sizeof ts, "%Y%m%d-%H%M%S", localtime(&t));
+        u.upload(a.ftp, keys, p2u8(u8p(exeDir()) / "cheat_backups" / ts));
+    }
+    ImGui::EndDisabled();
+    if (u.uploading) {
+        ImGui::SameLine(); if (ImGui::Button("Cancel##ch")) a.ftp.cancelAll();
+        ImGui::SameLine(); size_t d = u.done, n = u.total;
+        ImGui::ProgressBar(n ? (float)d / n : 0.f, ImVec2(-1, 0), strfmt("%zu / %zu", d, n).c_str());
+    } else if (!conn) { ImGui::SameLine(); ImGui::TextDisabled("Connect to the PS4 first."); }
+    { std::lock_guard<std::mutex> l(u.m); if (!u.status.empty()) ImGui::TextWrapped("%s", u.status.c_str()); }
+
+    if (!multi.empty()) {
+        ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.2f, 1), "%zu files come in more than one version. Check the picked version before uploading.", multi.size());
+        ImGui::SameLine(); ImGui::Checkbox("Show only these", &a.cheatChoicesOnly);
+    }
+    const std::vector<std::string>& rows = a.cheatChoicesOnly && !multi.empty() ? multi : all;
+
+    std::string chKey; int chOpt = -1;
+    if (ImGui::BeginTable("ct", 3, ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable | ImGuiTableFlags_BordersInnerV)) {
+        ImGui::TableSetupScrollFreeze(0, 1);
+        ImGui::TableSetupColumn("Goes to", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+        ImGui::TableSetupColumn("Size", ImGuiTableColumnFlags_WidthFixed, 90 * a.cfg.uiScale);
+        ImGui::TableSetupColumn("From (pick one when several files share a name)", ImGuiTableColumnFlags_WidthStretch, 1.5f);
+        ImGui::TableHeadersRow();
+        std::lock_guard<std::mutex> l(u.m);
+        ImGuiListClipper clip; clip.Begin((int)rows.size(), ImGui::GetFrameHeightWithSpacing());
+        while (clip.Step()) for (int i = clip.DisplayStart; i < clip.DisplayEnd; i++) {
+            ImGui::TableNextRow(0, ImGui::GetFrameHeightWithSpacing());
+            auto it = u.files.find(rows[i]); if (it == u.files.end()) continue;
+            CheatFile& f = it->second; const CheatOption& cur = f.options[f.pick];
+            ImGui::PushID(rows[i].c_str());
+            ImGui::TableNextColumn(); ImGui::TextUnformatted(f.dest.c_str());
+            ImGui::TableNextColumn(); ImGui::TextUnformatted(humanSize(cur.data->size()).c_str());
+            ImGui::TableNextColumn();
+            if (f.options.size() == 1) ImGui::TextDisabled("%s", cur.source.c_str());
+            else {
+                ImGui::BeginDisabled(busy);
+                ImGui::SetNextItemWidth(-1);
+                auto label = [](const CheatOption& o) {
+                    std::string v = o.variant; for (auto& x : o.also) v += "  =  " + x;
+                    return v.empty() ? o.source : v + "  |  " + o.source;
+                };
+                if (ImGui::BeginCombo("##opt", label(cur).c_str())) {
+                    for (int o = 0; o < (int)f.options.size(); o++)
+                        if (ImGui::Selectable((label(f.options[o]) + "##" + std::to_string(o)).c_str(), o == f.pick)) { chKey = rows[i]; chOpt = o; }
+                    ImGui::EndCombo();
+                } else if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", cur.source.c_str());
+                ImGui::EndDisabled();
+            }
+            ImGui::PopID();
+        }
+        ImGui::EndTable();
+    }
+    if (chOpt >= 0) u.choose(chKey, chOpt);
+}
+
 // ============================================================ settings tab
 static void drawSettingsTab(App& a) {
     auto& c = a.cfg.ftp; auto& f = a.games.cfg;
@@ -1309,12 +1415,14 @@ static void drawSettingsTab(App& a) {
 
     ImGui::SeparatorText("fPKG builder");
     ImGui::SetNextItemWidth(500); InputStr("Work folder", &f.workDir); ImGui::SameLine(); if (ImGui::Button("...##wd")) { auto d = pickFolderDialog(); if (!d.empty()) f.workDir = d; }
-    ImGui::SetNextItemWidth(500); InputStr("PKG tool exe", &f.pkgTool); ImGui::SameLine(); if (ImGui::Button("...##pt")) { auto d = openFileDialog("Programs", "*.exe"); if (!d.empty()) f.pkgTool = d; }
+    ImGui::SetNextItemWidth(200); InputStr("Save fPKGs on the PS4 in", &f.ps4Dir);
+    for (const char* d : {"/data/pkg", "/mnt/usb0", "/mnt/usb1"}) { ImGui::SameLine(); if (ImGui::SmallButton(d)) f.ps4Dir = d; }
+    ImGui::SetNextItemWidth(500); InputStr("PKG tool exe (blank = built in)", &f.pkgTool); ImGui::SameLine(); if (ImGui::Button("...##pt")) { auto d = openFileDialog("Programs", "*.exe"); if (!d.empty()) f.pkgTool = d; }
     ImGui::SetNextItemWidth(500); InputStr("PKG command", &f.pkgCmd);
     ImGui::SameLine(); if (ImGui::SmallButton("PkgTool preset")) f.pkgCmd = "\"{tool}\" pkg_build \"{gp4}\" \"{out}\"";
     ImGui::SameLine(); if (ImGui::SmallButton("orbis-pub-cmd preset")) f.pkgCmd = "\"{tool}\" img_create --oformat pkg --skip_digest --no_progress_bar \"{gp4}\" \"{out}\"";
     ImGui::SetNextItemWidth(500); InputStr("fSELF command (optional)", &f.fselfCmd);
-    Help("Run on every decrypted ELF before packing, e.g.\npython make_fself.py \"{in}\" \"{out}\"\nLeave empty when using orbis-pub-cmd (it fake-signs ELFs itself).");
+    Help("Run on every decrypted ELF before packing, e.g.\npython make_fself.py \"{in}\" \"{out}\"\nLeave empty to use the built-in signer.");
     ImGui::SetNextItemWidth(500); InputStr("Excluded files (;)", &f.excludes);
     ImGui::Checkbox("Merge installed update (patch0) into the dump", &f.mergePatch);
 
@@ -1389,18 +1497,24 @@ int main(int, char**) {
     bool done = false;
     while (!done) {
         SDL_Event ev;
+        static std::vector<std::string> dropped;  // files dropped on the Cheats tab
+        static uint64_t lastInput = 0;
+        if (nowMs() - lastInput > 1000) SDL_WaitEventTimeout(nullptr, 50);  // idle: 20 fps is enough for progress bars
         while (SDL_PollEvent(&ev)) {
+            lastInput = nowMs();
             ImGui_ImplSDL2_ProcessEvent(&ev);
             if (ev.type == SDL_QUIT) done = true;
             if (ev.type == SDL_WINDOWEVENT && ev.window.event == SDL_WINDOWEVENT_CLOSE && ev.window.windowID == SDL_GetWindowID(win)) done = true;
             if (ev.type == SDL_DROPFILE) {  // drag files from Explorer onto the window -> upload to current PS4 dir
                 std::string f = ev.drop.file; SDL_free(ev.drop.file);
-                if (a.ftp.state() == ConnState::Connected) {
+                if (a.cheatsTabOpen) dropped.push_back(f);
+                else if (a.ftp.state() == ConnState::Connected) {
                     std::error_code ec; bool dir = fs::is_directory(u8p(f), ec);
                     a.ftp.queueUpload(f, joinRemote(a.remotePath, p2u8(u8p(f).filename())), dir);
                 }
             }
         }
+        if (!dropped.empty() && !a.cheatUp.loading && !a.cheatUp.uploading) { a.cheatUp.add(dropped); dropped.clear(); }
         if (SDL_GetWindowFlags(win) & SDL_WINDOW_MINIMIZED) { SDL_Delay(50); continue; }
         ImGui_ImplSDLRenderer2_NewFrame();
         ImGui_ImplSDL2_NewFrame();
@@ -1422,6 +1536,8 @@ int main(int, char**) {
             if (ImGui::BeginTabItem("Games / fPKG")) { drawGamesTab(a); ImGui::EndTabItem(); }
             if (ImGui::BeginTabItem("Live Memory", nullptr, a.gotoMemTab ? ImGuiTabItemFlags_SetSelected : 0)) { drawMemoryTab(a); ImGui::EndTabItem(); }
             a.gotoMemTab = false;
+            a.cheatsTabOpen = ImGui::BeginTabItem("Cheats");
+            if (a.cheatsTabOpen) { drawCheatsTab(a); ImGui::EndTabItem(); }
             if (ImGui::BeginTabItem("Payload")) { drawPayloadTab(a); ImGui::EndTabItem(); }
             if (ImGui::BeginTabItem("Settings")) { drawSettingsTab(a); ImGui::EndTabItem(); }
             if (ImGui::BeginTabItem("Log")) { drawLog(a); ImGui::EndTabItem(); }
