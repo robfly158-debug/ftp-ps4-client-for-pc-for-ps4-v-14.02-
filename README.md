@@ -7,8 +7,9 @@ Replaces the old `ftp_client.exe` (v1.0b/v1.0c). Download from [Releases](../../
 
 A FileZilla-style FTP client for a jailbroken PS4 (GoldHEN FTP on port 2121, or the ftps4 payload on port 1337). It also has:
 
-- **Games / fPKG**: scans your installed games, dumps a running game, builds an fPKG and installs it on the PS4.
+- **Games / fPKG**: scans your installed games, and builds an fPKG of the running game straight onto the PS4 with one click.
 - **Live Memory**: a scanner and editor for the memory of a running game, using the ps4debug payload.
+- **Cheats**: uploads GoldHEN cheats and game patches from zips or folders into the right folders.
 - **Payload**: sends .bin and .elf files to the bin loader (GoldHEN uses port 9090).
 
 It's a single `PS4FTPStudio.exe`. Nothing needs installing. Settings are saved in `ps4ftpstudio.ini` next to the exe.
@@ -34,17 +35,18 @@ It's a single `PS4FTPStudio.exe`. Nothing needs installing. Settings are saved i
 ## Games / fPKG tab
 1. Connect, then click **Scan PS4 games**. It reads each game's title, icon, content ID, version and whether an update is installed.
 2. **Start the game on the PS4.** While a game runs, its decrypted files are mounted at `/mnt/sandbox/pfsmnt/CUSAxxxxx-app0`. GoldHEN 2.x's FTP automatically decrypts eboot.bin and the .sprx files as they download.
-3. Click **Dump + Build fPKG**. It downloads app0, plus patch0 merged in if an update is installed, into `fpkg_work\CUSAxxxxx\app`. If the dump is interrupted, click it again and it continues where it stopped. Then it writes `CUSAxxxxx.gp4` and runs your PKG tool.
-4. Click **Install fPKG**:
+3. Click **Build fPKG onto PS4**. The app copies the game to a temporary folder on your PC (with the installed update merged in), fake-signs it, builds the fPKG, saves it to `/data/pkg` on the PS4, checks its size and then removes the temporary files. If it is interrupted, click it again and it continues. Your PC needs free space for about twice the game's size while it runs.
+   - On the PS4, install it from GoldHEN → Package Installer.
+   - Settings → fPKG builder changes the PS4 folder, for example to a USB drive.
+   - **Build on PC** does the same but keeps the game files and the fPKG in `fpkg_work\CUSAxxxxx`.
+4. After **Build on PC**, click **Install fPKG**:
    - **RPI**: open *Remote Package Installer* on the PS4. This app serves the pkg from your PC over HTTP (port 8090), sends the install request and shows progress.
    - **FTP**: uploads to `/data/pkg`. Then on the PS4 go to GoldHEN → Package Installer.
 
    You can also install any .pkg using the field at the top of the tab.
 
-**Tools you need to provide** (Settings → fPKG builder):
-- A PKG builder. Either **PkgTool.Core.exe** from LibOrbisPkg (`pkg_build`), or **orbis-pub-cmd.exe**. A preset button for each fills in the command line.
-- Optional: an **fSELF command**, e.g. `python make_fself.py "{in}" "{out}"`. It runs on every decrypted ELF before packing. Leave it empty if you use orbis-pub-cmd.
-- Allow the exe through Windows Firewall so the PS4 can download from your PC.
+The PKG builder (PkgTool from LibOrbisPkg) and the fake-signer are built into the Windows version. To use your own instead, set them in Settings → fPKG builder. Building is not available on Android.
+- For RPI installs: allow the exe through Windows Firewall so the PS4 can download from your PC.
 
 ## Live Memory tab
 Use **A- / A+** (top right) to make all text bigger or smaller.
@@ -64,6 +66,15 @@ Use **A- / A+** (top right) to make all text bigger or smaller.
 5. **Memory map**: searches skip code, screen buffers and system libraries by default.
 6. **Advanced scan**: the full Cheat Engine-style scanner for experienced users.
 
+## Cheats tab
+1. Connect, then add your files: **Add zip / file**, **Add folder**, or drop them on the window. On Android, select them in the Files tab and use **Add selection from Files tab**. Zips inside zips work too.
+2. Files are sorted by type into `/user/data/GoldHEN/`: `.json`, `.shn` and `.mc4` go to `cheats/<type>/`, and patch `.xml` files go to `patches/xml/`. Anything not named after a title ID is ignored.
+3. If several files share a name (e.g. a patch with "On" and "Off" versions), pick one in the **From** column. The most recently added archive is the default. Picking a version applies it to that archive's other files too.
+4. Optional: filter by title ID to upload cheats for one game only.
+5. Click **Upload**. Files that are already up to date are skipped, replaced files are saved in `cheat_backups` next to the exe first, and sizes are checked at the end.
+
+Then turn the cheats or patches on in GoldHEN on the PS4. Patches need the Game Patch plugin.
+
 ## Building from source
 ```bash
 ./build.sh
@@ -77,8 +88,10 @@ The Android build is in `android/` (see `android/build.sh`). The code is in `src
 | `ftp.*` | FTP protocol |
 | `session.*` | Worker thread, reconnect and resume |
 | `games.*` | Game scan, dump, GP4, PKG build, HTTP server and installer |
+| `cheats.*` | Cheat and patch uploader |
+| `fself.*` | Fake-signs decrypted executables |
 | `ps4debug.*` and `scanner.*` | Memory tools |
 | `main.cpp` | UI |
 
 
-License: GPL-3.0 (see LICENSE). Uses Dear ImGui (MIT), SDL2 (zlib) and stb_image (public domain).
+License: GPL-3.0 (see LICENSE). Uses Dear ImGui (MIT), SDL2 (zlib), stb_image (public domain) and PkgTool from LibOrbisPkg (LGPL-3.0, see `third_party/pkgtool`).

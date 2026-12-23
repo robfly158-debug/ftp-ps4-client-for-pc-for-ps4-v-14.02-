@@ -1,5 +1,5 @@
 // Games tab back-end: scan installed games over FTP, dump decrypted app0 (GoldHEN auto-decrypts
-// SELFs on download), fake-sign, generate GP4, build fPKG with an external PKG tool, and install
+// SELFs on download), fake-sign, generate GP4, build fPKG with the built-in (or an external) PKG tool, and install
 // it on the PS4 via Remote Package Installer (HTTP) or by FTP upload to /data/pkg.
 #pragma once
 #include "session.h"
@@ -48,6 +48,7 @@ struct FpkgSettings {
                            "sce_sys/.general_digests;sce_sys/.unknown_0xC0;sce_sys/.metas;sce_sys/.entry_names;"
                            "sce_sys/app/playgo-chunk.sha;sce_sys/app/playgo-manifest.xml";
     bool mergePatch = true;
+    std::string ps4Dir = "/data/pkg";         // where finished fPKGs go on the PS4
     int httpPort = 8090;
     int rpiPort = 12800;
     std::string pcIp;                         // empty = auto
@@ -73,7 +74,9 @@ public:
     std::vector<GamePtr> games() { std::lock_guard<std::mutex> g(m_); return games_; }
     bool scanning() const { return scanning_; }
 
-    void dumpAndBuild(const GamePtr& g);  // dump via FTP then build on a helper thread
+    // Dump via FTP, then build on a helper thread. toPs4: also move the fPKG to cfg.ps4Dir and remove the PC copy.
+    void dumpAndBuild(const GamePtr& g, bool toPs4);
+    static bool hasBuiltinTool();
     void buildOnly(const GamePtr& g);     // build from an existing local dump
     void installRpi(const std::string& pkgPath, const std::string& ps4Ip);
     void installViaFtp(const std::string& pkgPath);
@@ -91,6 +94,7 @@ public:
 
 private:
     bool build(const GamePtr& g, FpkgSettings c);
+    void sendToPs4(const GamePtr& g, FpkgSettings c, std::shared_ptr<void> busy);
     static bool writeGp4(const std::string& excludes, const std::string& dir, const std::string& gp4, std::string& contentId);
     FtpSession& s_;
     std::mutex m_;

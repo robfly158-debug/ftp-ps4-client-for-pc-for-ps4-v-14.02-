@@ -1,10 +1,14 @@
 #include "games.h"
+#include "fself.h"
 #include "net.h"
 #include "util.h"
 #include <algorithm>
 #include <cstring>
 #include <regex>
 #include <set>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 // ---------------- param.sfo ----------------
 bool parseSfo(const std::vector<uint8_t>& d, SfoData& out) {
@@ -19,7 +23,7 @@ bool parseSfo(const std::vector<uint8_t>& d, SfoData& out) {
         uint32_t len = u32(e + 4), dof = u32(e + 12);
         size_t kp = keyT + ko, dp = dataT + dof;
         if (kp >= d.size() || dp + len > d.size()) continue;
-        std::string key((const char*)&d[kp]);
+        std::string key((const char*)&d[kp], strnlen((const char*)&d[kp], d.size() - kp));
         if (fmt == 0x0404 && len >= 4) out.num[key] = u32(dp);
         else { std::string v((const char*)&d[dp], len); v = v.c_str(); out.str[key] = v; }
     }
@@ -49,6 +53,9 @@ static std::string xmlEsc(const std::string& s) {
     return r;
 }
 
+// Clears a flag when the last copy goes away, so tasks dropped by Disconnect cannot leave it set.
+static std::shared_ptr<void> clearLater(std::atomic<bool>& f) { return std::shared_ptr<void>(nullptr, [&f](void*) { f = false; }); }
+
 GameManager::GameManager(FtpSession& s) : s_(s) { cfg.workDir = p2u8(u8p(exeDir()) / "fpkg_work"); }
 GameManager::~GameManager() {
     if (buildTh_.joinable()) buildTh_.join();
@@ -60,10 +67,10 @@ std::string GameManager::dumpDirFor(const std::string& work, const GamePtr& g) {
 
 // ---------------- scan ----------------
 void GameManager::scan() {
-    if (scanning_) return;
-    scanning_ = true;
+    if (scanning_.exchange(true)) return;
+    auto busy = clearLater(scanning_);
     { std::lock_guard<std::mutex> l(m_); games_.clear(); }
-    s_.post([this](FtpSession& s) {
+    s_.post([this, busy](FtpSession& s) {
         std::regex idRe("^[A-Z]{4}[0-9]{5}$");
         std::vector<GamePtr> found;
         struct Src { const char* dir; bool ext; };
@@ -71,7 +78,7 @@ void GameManager::scan() {
             std::vector<FtpEntry> v;
             s.setBusy(std::string("Scanning ") + src.dir);
             FtpErr e = s.withRetry("LIST", [&](FtpClient& c) { return c.list(src.dir, v); });
-            if (e == FtpErr::Net) { LOGE("Game scan failed: not connected"); scanning_ = false; return; }
+            if (e == FtpErr::Net) { LOGE("Game scan failed: not connected"); return; }
             for (auto& en : v) {
                 if (!en.isDir || !std::regex_match(en.name, idRe)) continue;
                 auto g = std::make_shared<Game>();
@@ -116,14 +123,14 @@ void GameManager::scan() {
         { std::lock_guard<std::mutex> l(m_);
           std::sort(games_.begin(), games_.end(), [](const GamePtr& a, const GamePtr& b) { return toLower(a->get().title) < toLower(b->get().title); }); }
         LOGOK("Game scan finished: %zu titles", found.size());
-        scanning_ = false;
     });
 }
 
 // ---------------- now playing ----------------
 void GameManager::pollNowPlaying() {
     if (polling_.exchange(true)) return;
-    s_.post([this](FtpSession& s) {
+    auto busy = clearLater(polling_);
+    s_.post([this, busy](FtpSession& s) {
         s.client().quiet = true;
         std::vector<FtpEntry> v;
         FtpErr e = s.withRetry("LIST", [&](FtpClient& c) { return c.list("/mnt/sandbox/pfsmnt", v); });
@@ -166,7 +173,6 @@ void GameManager::pollNowPlaying() {
             if (np.valid) LOGOK("Now playing: %s (%s)", np.title.c_str(), np.titleId.c_str());
             else LOGI("No game running on the PS4");
         }
-        polling_ = false;
     });
 }
 
@@ -205,62 +211,141 @@ std::string GameManager::titleName(const std::string& id) {
 }
 
 // ---------------- dump ----------------
-static bool dumpTree(FtpSession& s, const std::string& remote, const std::string& local, Game& g) {
-    std::vector<std::pair<std::string, FtpEntry>> files;
-    if (!s.listRecursive(remote, files)) return false;
-    uint64_t total = 0; for (auto& f : files) total += f.second.size;
-    LOGI("Dumping %s: %zu files, %s", remote.c_str(), files.size(), humanSize(total).c_str());
-    std::vector<XferPtr> xs;
+static bool isExecName(const std::string& rel) {
+    std::string e = toLower(rel.substr(std::min(rel.rfind('.'), rel.size())));
+    return e == ".bin" || e == ".elf" || e == ".self" || e == ".prx" || e == ".sprx";
+}
+
+// Downloads app0 with patch0 laid over it. Finished files are recorded in .dump_files, so an interrupted dump
+// continues exactly where it stopped even though decrypted executables never match their listed size.
+static bool dumpGame(FtpSession& s, const std::vector<std::string>& roots, const std::string& base, Game& g) {
+    struct Src { std::string remote; uint64_t size; bool over; };
+    std::map<std::string, Src> files;
+    std::string appDir = p2u8(u8p(base) / "app"), listPath = p2u8(u8p(base) / ".dump_files");
+    g.setStage("Listing files...");
+    for (auto& root : roots) {
+        std::vector<std::pair<std::string, FtpEntry>> v;
+        if (!s.listRecursive(root, v)) return false;
+        for (auto& f : v) {
+            std::string rel = f.first.substr(root.size());
+            while (!rel.empty() && rel[0] == '/') rel.erase(0, 1);
+            files[rel] = {f.first, f.second.size, files.count(rel) > 0};
+        }
+    }
+    uint64_t total = 0, pkgSize = 256ull << 20;  // files take whole 64 KB blocks inside a package
+    for (auto& f : files) { total += f.second.size; pkgSize += (f.second.size + 0xFFFF) / 0x10000 * 0x10000 * 65 / 64; }
+    std::error_code ec; fs::create_directories(u8p(appDir), ec);
+
+    std::map<std::string, int64_t> have;  // rel -> local size when it finished
+    std::vector<uint8_t> raw;
+    if (readWholeFile(listPath, raw)) for (auto& l : split(std::string(raw.begin(), raw.end()), '\n')) {
+        size_t t = l.rfind('\t');
+        if (t != std::string::npos) have[l.substr(0, t)] = strtoll(l.c_str() + t + 1, nullptr, 10);
+    }
+    auto localOf = [&](const std::string& rel) { return p2u8(u8p(appDir) / u8p(rel).make_preferred()); };
+    uint64_t left = 0;
+    std::vector<std::pair<const std::string, Src>*> todo;
     for (auto& f : files) {
-        std::string rel = f.first.substr(remote.size());
-        while (!rel.empty() && rel[0] == '/') rel.erase(0, 1);
-        xs.push_back(s.addTransfer(XferDir::Download, p2u8(u8p(local) / u8p(rel).make_preferred()), f.first, f.second.size, true));
+        auto h = have.find(f.first);
+        if (h != have.end() && h->second >= 0 && fileSize(localOf(f.first)) == h->second) continue;
+        todo.push_back(&f); left += f.second.size;
     }
-    size_t i = 0, failed = 0;
-    for (auto& x : xs) {
-        g.setStage(strfmt("Dumping %zu/%zu", ++i, xs.size()));
-        if (!s.runTransfer(x)) failed++;
-        if (s.cancelFlag) return false;
+    LOGI("Dumping %s: %zu files, %s (%s still to copy)", g.titleId.c_str(), files.size(), humanSize(total).c_str(), humanSize(left).c_str());
+    auto sp = fs::space(u8p(base), ec);
+    if (!ec && sp.available < left + pkgSize) {
+        LOGE("Not enough free space in %s: building needs about %s while it runs, %s is free.", base.c_str(), humanSize(left + pkgSize).c_str(), humanSize(sp.available).c_str());
+        g.setStage("Not enough temporary space on this PC"); return false;
     }
-    if (failed) { LOGE("%zu files failed to dump - press Dump again to resume", failed); return false; }
+    std::vector<XferPtr> xs;
+    for (auto* f : todo) {
+        auto x = s.addTransfer(XferDir::Download, localOf(f->first), f->second.remote, f->second.size, false);
+        x->noResume = isExecName(f->first);
+        // a leftover from an older dump may be the un-patched version of this file
+        if (x->noResume || f->second.over) fs::remove(u8p(x->local), ec);
+        else x->skipIfSameSize = true;
+        xs.push_back(x);
+    }
+    FILE* done = ufopen(listPath, "ab");
+    if (!done) { LOGE("Cannot write %s", listPath.c_str()); return false; }
+    size_t failed = 0;
+    for (size_t i = 0; i < xs.size(); i++) {
+        if (i % 8 == 0 || xs[i]->size > (8u << 20)) g.setStage(strfmt("Copying game files %zu/%zu", i + 1, xs.size()));
+        if (s.runTransfer(xs[i])) { fprintf(done, "%s\t%lld\n", todo[i]->first.c_str(), (long long)fileSize(xs[i]->local)); fflush(done); }
+        else failed++;
+        if (s.cancelFlag || s.state() == ConnState::Disconnected) { failed = 1; for (size_t k = i + 1; k < xs.size(); k++) xs[k]->state = (int)XferState::Cancelled; break; }
+    }
+    fclose(done);
+    if (failed) { LOGE("Dump of %s is not complete - press the button again to continue", g.titleId.c_str()); return false; }
     return true;
 }
 
-void GameManager::dumpAndBuild(const GamePtr& g) {
-    if (building_) { LOGW("A build is already running"); return; }
-    building_ = true;
+void GameManager::dumpAndBuild(const GamePtr& g, bool toPs4) {
+    if (building_.exchange(true)) { LOGW("A build is already running"); return; }
+    auto busy = clearLater(building_);
     g->setStage("Queued");
     FpkgSettings c = cfg;
-    s_.post([this, g, c](FtpSession& s) {
+    s_.post([this, g, c, toPs4, busy](FtpSession& s) {
         std::string base = dumpDirFor(c.workDir, g);
         std::string appDir = p2u8(u8p(base) / "app");
-        std::string marker = p2u8(u8p(appDir) / ".dump_ok");
+        std::string marker = p2u8(u8p(appDir) / ".dump_ok"), temp = p2u8(u8p(base) / ".temporary");
+        std::error_code ec;
+        // Only a folder this mode created itself is removed at the end; an existing dump is always kept.
+        bool fresh = !fs::exists(u8p(base), ec) || fs::is_empty(u8p(base), ec);
+        fs::create_directories(u8p(base), ec);
+        if (toPs4 && fresh) writeWholeFile(temp, "", 0);
+        if (!toPs4) fs::remove(u8p(temp), ec);
         if (fileSize(marker) < 0) {
             std::vector<FtpEntry> v;
             s.withRetry("LIST", [&](FtpClient& c) { return c.list("/mnt/sandbox/pfsmnt", v); });
             bool app0 = false, patch0 = false;
             for (auto& e : v) { if (e.name == g->titleId + "-app0") app0 = true; if (e.name == g->titleId + "-patch0") patch0 = true; }
             if (!app0) {
-                LOGE("%s is not running. Start the game on the PS4 (GoldHEN FTP must be on), then press Dump again.", g->titleId.c_str());
+                LOGE("%s is not running. Start the game on the PS4 (GoldHEN FTP must be on), then try again.", g->titleId.c_str());
                 LOGI("While a game runs its decrypted files are mounted at /mnt/sandbox/pfsmnt/%s-app0", g->titleId.c_str());
-                g->setStage("Start the game on PS4 first"); building_ = false; return;
+                g->setStage("Start the game on PS4 first"); return;
             }
-            if (!dumpTree(s, "/mnt/sandbox/pfsmnt/" + g->titleId + "-app0", appDir, *g)) { g->setStage("Dump incomplete"); building_ = false; return; }
-            if (patch0 && c.mergePatch) {
-                std::string pDir = p2u8(u8p(base) / "patch");
-                if (!dumpTree(s, "/mnt/sandbox/pfsmnt/" + g->titleId + "-patch0", pDir, *g)) { g->setStage("Patch dump incomplete"); building_ = false; return; }
-                LOGI("Merging update into base dump...");
-                std::error_code ec;
-                fs::copy(u8p(pDir), u8p(appDir), fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
-                if (ec) { LOGE("Merge failed: %s", ec.message().c_str()); g->setStage("Merge failed"); building_ = false; return; }
-            }
+            std::vector<std::string> roots{"/mnt/sandbox/pfsmnt/" + g->titleId + "-app0"};
+            if (patch0 && c.mergePatch) roots.push_back("/mnt/sandbox/pfsmnt/" + g->titleId + "-patch0");
+            g->setStage("");
+            if (!dumpGame(s, roots, base, *g)) { if (!startsWith(g->get().stage, "Not enough")) g->setStage("Copy incomplete - press again to continue"); return; }
             writeWholeFile(marker, "ok", 2);
             LOGOK("Dump of %s complete: %s", g->titleId.c_str(), appDir.c_str());
         } else {
             LOGI("Using existing dump in %s (delete the folder to dump again)", appDir.c_str());
         }
         if (buildTh_.joinable()) buildTh_.join();
-        buildTh_ = std::thread([this, g, c] { build(g, c); building_ = false; });
+        buildTh_ = std::thread([this, g, c, toPs4, busy] { if (build(g, c) && toPs4) sendToPs4(g, c, busy); });
+    });
+}
+
+// Upload under a temporary name, check the size, then rename, so the PS4 never shows a half-written package.
+void GameManager::sendToPs4(const GamePtr& g, FpkgSettings c, std::shared_ptr<void> busy) {
+    std::string pkg = g->get().builtPkg;
+    g->setStage("Waiting to copy the fPKG to the PS4");
+    s_.post([g, c, pkg, busy](FtpSession& s) {
+        std::string dir = trim(c.ps4Dir); while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
+        if (dir.empty() || dir[0] != '/') dir = "/data/pkg";
+        std::string dest = joinRemote(dir, p2u8(u8p(pkg).filename())), part = dest + ".part";
+        auto fail = [&](const std::string& why) { LOGE("%s: %s. The fPKG is still on this PC: %s", g->titleId.c_str(), why.c_str(), pkg.c_str()); g->setStage("Copy to PS4 failed - use Install fPKG to retry"); };
+        g->setStage("Copying the fPKG to the PS4...");
+        s.withRetry("MKD", [&](FtpClient& f) { return f.simple("MKD " + dir); });
+        auto x = s.addTransfer(XferDir::Upload, pkg, part, (uint64_t)std::max<int64_t>(0, fileSize(pkg)), false);
+        if (!s.runTransfer(x)) return fail("upload failed (" + x->error() + ")");
+        std::vector<FtpEntry> v; uint64_t got = ~0ull; bool exists = false;
+        if (s.withRetry("LIST", [&](FtpClient& f) { return f.list(dir, v); }) != FtpErr::Ok) return fail("cannot check the upload");
+        for (auto& e : v) { if (e.name == remoteBase(part)) got = e.size; if (e.name == remoteBase(dest)) exists = true; }
+        if (got != (uint64_t)fileSize(pkg)) return fail("size on the PS4 does not match");
+        if (exists) s.withRetry("DELE", [&](FtpClient& f) { return f.simple("DELE " + dest); });
+        FtpErr e = s.withRetry("RNFR", [&](FtpClient& f) { FtpErr r = f.simple("RNFR " + part, 3); return r == FtpErr::Ok ? f.simple("RNTO " + dest) : r; });
+        if (e != FtpErr::Ok) return fail("cannot rename " + part);
+        std::string base = dumpDirFor(c.workDir, g);
+        if (fileSize(p2u8(u8p(base) / ".temporary")) >= 0) {
+            std::error_code ec; fs::remove_all(u8p(base), ec);
+            if (ec) LOGW("Could not remove temporary files in %s: %s", base.c_str(), ec.message().c_str());
+            else g->mutate([](GameInfo& i) { i.builtPkg.clear(); });
+        }
+        LOGOK("fPKG is on the PS4: %s. Install it from GoldHEN -> Package Installer.", dest.c_str());
+        g->setStage("On the PS4: " + dest);
     });
 }
 
@@ -270,9 +355,50 @@ void GameManager::buildOnly(const GamePtr& g) {
         LOGE("No dump found at %s\\app - use Dump + Build first, or copy a dump there.", dumpDir(g).c_str()); return;
     }
     building_ = true;
+    auto busy = clearLater(building_);
     if (buildTh_.joinable()) buildTh_.join();
     FpkgSettings c = cfg;
-    buildTh_ = std::thread([this, g, c] { build(g, c); building_ = false; });
+    buildTh_ = std::thread([this, g, c, busy] { build(g, c); });
+}
+
+// ---------------- built-in tools ----------------
+bool GameManager::hasBuiltinTool() {
+#ifdef _WIN32
+    return true;
+#else
+    return false;
+#endif
+}
+// PkgTool (LibOrbisPkg) is stored inside the exe; unpack it next to the work folder.
+static std::string unpackPkgTool(const std::string& workDir) {
+#ifdef _WIN32
+    HRSRC r = FindResourceW(nullptr, MAKEINTRESOURCEW(101), MAKEINTRESOURCEW(10));
+    HGLOBAL h = r ? LoadResource(nullptr, r) : nullptr;
+    const void* p = h ? LockResource(h) : nullptr;
+    if (!p) return "";
+    std::string dir = p2u8(u8p(workDir) / "tools"), exe = p2u8(u8p(dir) / "PkgTool.exe");
+    std::error_code ec; fs::create_directories(u8p(dir), ec);
+    return writeWholeFile(exe, p, SizeofResource(nullptr, r)) ? exe : "";
+#else
+    (void)workDir; return "";
+#endif
+}
+
+// An installed update's param.sfo says "gp" (patch). A full game package must say "gd" or the PS4 rejects it.
+static bool fixCategory(const std::string& path) {
+    std::vector<uint8_t> d; SfoData sd;
+    if (!readWholeFile(path, d) || !parseSfo(d, sd)) return false;
+    if (sd.str["CATEGORY"] != "gp") return true;
+    auto u32 = [&](size_t o) { uint32_t v; memcpy(&v, &d[o], 4); return v; };
+    for (uint32_t i = 0, n = u32(16); i < n; i++) {
+        size_t e = 20 + i * 16, kp = u32(8) + (d[e] | d[e + 1] << 8), dp = (size_t)u32(12) + u32(e + 12);
+        if (kp + 9 <= d.size() && memcmp(&d[kp], "CATEGORY", 9) == 0 && dp + 2 <= d.size()) {
+            d[dp + 1] = 'd';
+            LOGI("Changed the package category from update to full game");
+            return writeWholeFile(path, d.data(), d.size());
+        }
+    }
+    return false;
 }
 
 static bool isElf(const std::string& p) {
@@ -310,14 +436,14 @@ bool GameManager::writeGp4(const std::string& excludes, const std::string& dir, 
     x += "  </files>\n  <rootdir>\n";
     // nested dir tree
     std::function<void(const std::string&, int)> emit = [&](const std::string& parent, int depth) {
-        for (auto& d : dirs) {
-            std::string p = parent.empty() ? "" : parent + "/";
-            if (!startsWith(d, p) || d == parent) continue;
+        std::string p = parent.empty() ? "" : parent + "/";
+        for (auto di = dirs.lower_bound(p); di != dirs.end() && startsWith(*di, p); ++di) {  // sorted: children are contiguous
+            const std::string& d = *di;
             std::string rest = d.substr(p.size());
             if (rest.find('/') != std::string::npos) continue;
             std::string ind(4 + depth * 2, ' ');
-            bool hasKids = false;
-            for (auto& k : dirs) if (startsWith(k, d + "/")) { hasKids = true; break; }
+            auto kid = dirs.lower_bound(d + "/");
+            bool hasKids = kid != dirs.end() && startsWith(*kid, d + "/");
             if (!hasKids) x += ind + "<dir targ_name=\"" + xmlEsc(rest) + "\" />\n";
             else { x += ind + "<dir targ_name=\"" + xmlEsc(rest) + "\">\n"; emit(d, depth + 1); x += ind + "</dir>\n"; }
         }
@@ -347,16 +473,35 @@ bool GameManager::build(const GamePtr& g, FpkgSettings cfg) {
             n++;
         }
         LOGOK("Fake-signed %d executables", n);
-    } else {
-        LOGW("No fSELF command set: ELF executables are packed as-is (OK for orbis-pub-cmd, which signs them itself).");
+    } else if (toLower(p2u8(u8p(cfg.pkgTool).filename())).find("orbis-pub") == std::string::npos) {  // orbis-pub-cmd signs by itself
+        stage("Fake-signing executables...");
+        std::error_code ec; int n = 0;
+        for (auto it = fs::recursive_directory_iterator(u8p(dir), ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+            std::error_code e2;
+            if (!it->is_regular_file(e2)) continue;
+            std::string p = p2u8(it->path()), err;
+            if (!isElf(p)) continue;
+            std::vector<uint8_t> in, out;
+            std::string tmp = p + ".fself";
+            if (!readWholeFile(p, in)) err = "cannot read file";
+            else if (makeFself(in, out, err)) {
+                if (!writeWholeFile(tmp, out.data(), out.size())) err = "cannot write file (disk full?)";
+                else { fs::rename(u8p(tmp), it->path(), e2); if (e2) err = e2.message(); }
+            }
+            if (!err.empty()) { fs::remove(u8p(tmp), e2); LOGE("Cannot sign %s: %s", p.c_str(), err.c_str()); stage("Signing failed"); return false; }
+            n++;
+        }
+        LOGOK("Fake-signed %d executables", n);
     }
+    if (!fixCategory(p2u8(u8p(dir) / "sce_sys" / "param.sfo"))) { LOGE("param.sfo missing or invalid in dump"); stage("Dump has no valid param.sfo"); return false; }
     stage("Writing GP4 project...");
     std::string gp4 = p2u8(u8p(base) / (g->titleId + ".gp4")), cid;
     if (!writeGp4(cfg.excludes, dir, gp4, cid)) { stage("GP4 failed"); return false; }
-    if (trim(cfg.pkgTool).empty() || fileSize(cfg.pkgTool) < 0) {
-        LOGE("PKG tool not set. Settings -> fPKG: pick PkgTool.Core.exe (LibOrbisPkg) or orbis-pub-cmd.exe.");
-        stage("GP4 ready - set PKG tool"); return false;
-    }
+    if (trim(cfg.pkgTool).empty()) {
+        cfg.pkgTool = unpackPkgTool(cfg.workDir);
+        cfg.pkgCmd = FpkgSettings().pkgCmd;
+        if (cfg.pkgTool.empty()) { LOGE("The built-in PKG builder is only in the Windows version."); stage("PKG builder not available"); return false; }
+    } else if (fileSize(cfg.pkgTool) < 0) { LOGE("PKG tool not found: %s. Clear it in Settings to use the built-in one.", cfg.pkgTool.c_str()); stage("PKG tool not found"); return false; }
     std::string out = p2u8(u8p(base) / "pkg");
     std::error_code ec; fs::create_directories(u8p(out), ec);
     std::string cmd = replaceAll(replaceAll(replaceAll(cfg.pkgCmd, "{tool}", cfg.pkgTool), "{gp4}", gp4), "{out}", out);
